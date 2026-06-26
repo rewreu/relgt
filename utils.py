@@ -1,6 +1,7 @@
 import random
 import os
 import time
+import hashlib
 from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
 from typing import List, Optional, Tuple, Dict
@@ -24,6 +25,13 @@ from collections import defaultdict
 
 GLOBAL_ADJ = None
 GLOBAL_ALL_NODES = None
+
+def _stable_seed(*parts) -> int:
+    joined = "|".join(str(part) for part in parts)
+    return int.from_bytes(hashlib.blake2b(joined.encode("utf-8"), digest_size=8).digest(), "big") & 0xffffffff
+
+def _sorted_nodes(nodes):
+    return sorted(nodes, key=lambda item: (item[0], item[1]))
 
 class GloveTextEmbedding:
         def __init__(self, device: torch.device):
@@ -76,9 +84,9 @@ def gather_1_and_2_hop_with_seed_time(
     # Gather 1-hop neighbors satisfying the time condition
     n1_full = adjacency[node_type][node_idx]
     if len(n1_full) > max_1hop_threshold:
-        n1_full = random.sample(list(n1_full), max_1hop_threshold)
+        n1_full = random.sample(_sorted_nodes(n1_full), max_1hop_threshold)
     else:
-        n1_full = list(n1_full)
+        n1_full = _sorted_nodes(n1_full)
         
     n1 = set()
     for (nbr_t, nbr_i) in n1_full:
@@ -93,9 +101,9 @@ def gather_1_and_2_hop_with_seed_time(
     for (nbr_t, nbr_i) in n1:
         nbr2_full = adjacency[nbr_t][nbr_i]
         if len(nbr2_full) > max_2hop_threshold:
-            nbr2_full = random.sample(list(nbr2_full), max_2hop_threshold)
+            nbr2_full = random.sample(_sorted_nodes(nbr2_full), max_2hop_threshold)
         else:
-            nbr2_full = list(nbr2_full)
+            nbr2_full = _sorted_nodes(nbr2_full)
             
         for (nbr2_t, nbr2_i) in nbr2_full:
             # Skip if we loop back to the original node
@@ -113,7 +121,7 @@ def gather_1_and_2_hop_with_seed_time(
     neighbors_with_time = []
 
     # Process 1-hop neighbors with hop distance 1
-    for (nbr_t, nbr_i) in n1:
+    for (nbr_t, nbr_i) in _sorted_nodes(n1):
         if hasattr(data[nbr_t], "time"):
             nbr_time = data[nbr_t].time[nbr_i].item()
             relative_time_days = (seed_time - nbr_time) / (60 * 60 * 24)
@@ -123,14 +131,14 @@ def gather_1_and_2_hop_with_seed_time(
         neighbors_with_time.append((nbr_t, nbr_i, 1, relative_time_days, None))
 
     # Process 2-hop neighbors with hop distance 2
-    for (nbr2_t, nbr2_i), connecting_1hops in n2.items():
+    for (nbr2_t, nbr2_i), connecting_1hops in sorted(n2.items(), key=lambda item: (item[0][0], item[0][1])):
         if hasattr(data[nbr2_t], "time"):
             nbr2_time = data[nbr2_t].time[nbr2_i].item()
             relative_time_days = (seed_time - nbr2_time) / (60 * 60 * 24)
         else:
             relative_time_days = 0  # no time entities
         # If multiple connecting 1-hop neighbors, we will handle in sampling
-        neighbors_with_time.append((nbr2_t, nbr2_i, 2, relative_time_days, connecting_1hops))
+        neighbors_with_time.append((nbr2_t, nbr2_i, 2, relative_time_days, _sorted_nodes(connecting_1hops)))
 
     return neighbors_with_time
 
@@ -239,7 +247,7 @@ def local_nodes_hetero(
         for nt in data.node_types:
             for i in range(data[nt].num_nodes):
                 all_nodes_all_types.append((nt, i))
-        GLOBAL_ALL_NODES = all_nodes_all_types
+        GLOBAL_ALL_NODES = _sorted_nodes(all_nodes_all_types)
     else:
         all_nodes_all_types = GLOBAL_ALL_NODES
 
@@ -251,12 +259,13 @@ def local_nodes_hetero(
     for i, node_idx_t in enumerate(seed_node_idxs):
         node_idx = node_idx_t.item()
         seed_t = table_input_time[i].item()
-        seed_val = hash((seed_node_type, node_idx, seed_t, K)) & 0xffffffff
+        seed_val = _stable_seed(seed_node_type, node_idx, seed_t, K)
         tasks.append((data, K, seed_node_type, node_idx, seed_t, seed_val))
 
     if num_workers is None:
         from multiprocessing import cpu_count
         num_workers = min(cpu_count()-20, len(tasks))
+    num_workers = max(1, min(num_workers, len(tasks)))
 
     # 4) Run neighbor sampling for each node in parallel
     with Pool(

@@ -3,6 +3,7 @@ import copy
 import json
 import math
 import os
+import random
 from pathlib import Path
 from typing import Dict
 import wandb
@@ -70,6 +71,8 @@ parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--out_dir", type=str, default="results/debug")
 parser.add_argument("--run_name", type=str, default="debug")
 parser.add_argument('--model_parameters', type=int, default=0, help='Number of model parameters')
+parser.add_argument("--metrics_file", type=str, default="results/metrics.jsonl")
+parser.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=True)
 parser.add_argument(
     "--cache_dir",
     type=str,
@@ -78,6 +81,17 @@ parser.add_argument(
 parser.add_argument("--train_stage", type=str, default="finetune", choices=["finetune"])
 
 args = parser.parse_args()
+
+if args.deterministic:
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    os.environ.setdefault("PYTHONHASHSEED", str(args.seed))
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    if torch.cuda.is_available():
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
+    torch.use_deterministic_algorithms(True, warn_only=True)
 
 ############################
 # 2. Initialize DDP and set device
@@ -108,6 +122,10 @@ print(f"Using device: {device}")
 if torch.cuda.is_available():
     torch.set_num_threads(1)
 seed_everything(args.seed)
+random.seed(args.seed)
+np.random.seed(args.seed)
+torch.manual_seed(args.seed)
+torch.cuda.manual_seed_all(args.seed)
 
 gpu_handle = init_gpu_utilization(local_rank)
 
@@ -156,6 +174,15 @@ data = {
 ############################
 # 4. Create DataLoaders (with a DistributedSampler for training)
 ############################
+def seed_worker(worker_id):
+    worker_seed = args.seed + worker_id
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+    torch.manual_seed(worker_seed)
+
+loader_generator = torch.Generator()
+loader_generator.manual_seed(args.seed)
+
 train_sampler = DistributedSampler(data["train"], shuffle=True, seed=args.seed)
 loader_train = DataLoader(
     data["train"], 
@@ -164,7 +191,9 @@ loader_train = DataLoader(
     collate_fn=data["train"].collate,
     num_workers=args.num_workers,
     persistent_workers=args.num_workers > 0,
-    pin_memory=True)
+    pin_memory=True,
+    worker_init_fn=seed_worker,
+    generator=loader_generator)
 
 val_sampler = DistributedSampler(data["val"], shuffle=False, seed=args.seed, drop_last=False)
 loader_val = DataLoader(
@@ -175,7 +204,9 @@ loader_val = DataLoader(
     collate_fn=data["val"].collate,
     num_workers=args.num_workers,
     persistent_workers=(args.num_workers > 0),
-    pin_memory=True
+    pin_memory=True,
+    worker_init_fn=seed_worker,
+    generator=loader_generator
 )
 
 test_sampler = DistributedSampler(data["test"], shuffle=False, seed=args.seed, drop_last=False)
@@ -187,7 +218,9 @@ loader_test = DataLoader(
     collate_fn=data["test"].collate,
     num_workers=args.num_workers,
     persistent_workers=(args.num_workers > 0),
-    pin_memory=True
+    pin_memory=True,
+    worker_init_fn=seed_worker,
+    generator=loader_generator
 )
 
 
@@ -455,6 +488,29 @@ if args.train_stage == "finetune":
         file_path = os.path.join(output_path, str(args.seed) + ".json")
         with open(file_path, "w") as f:
             json.dump(best_metrics_dict, f, indent=4)
+
+        metrics_path = Path(args.metrics_file)
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_record = {
+            "dataset": args.dataset,
+            "task": args.task,
+            "run_name": args.run_name,
+            "seed": args.seed,
+            "deterministic": args.deterministic,
+            "epochs": args.epochs,
+            "batch_size": args.batch_size,
+            "num_neighbors": args.num_neighbors,
+            "num_layers": args.num_layers,
+            "channels": args.channels,
+            "num_centroids": args.num_centroids,
+            "max_steps_per_epoch": args.max_steps_per_epoch,
+            "num_workers": args.num_workers,
+            "model_parameters": args.model_parameters,
+            "val_metrics": val_metrics,
+            "test_metrics": test_metrics,
+        }
+        with open(metrics_path, "a") as f:
+            f.write(json.dumps(metrics_record, default=float) + "\n")
     
     if local_rank == 0:
         print(f"[{args.train_stage.capitalize()} Stage] Training complete. No supervised evaluation performed.")
